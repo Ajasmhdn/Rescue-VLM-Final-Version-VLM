@@ -11,14 +11,10 @@ from transformers import (
 )
 from peft import LoraConfig, get_peft_model, PeftModel
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from dataset_loader import DisasterDataset
-from models.projector_v3 import MultimodalProjectorV3
+from models.projector_v3 import MultimodalProjectorV3, CrossSensorAlignment, fuse_features
 
-
-# ══════════════════════════════════════════════════════════
-#  SECTION 1 — CONFIG
-# ══════════════════════════════════════════════════════════
 
 TRAIN_JSON          = "data/train.json"
 VAL_JSON            = "data/validation.json"
@@ -27,7 +23,7 @@ CHECKPOINT_DIR      = os.path.join(OUTPUT_DIR, "checkpoints")
 BEST_CKPT_DIR       = os.path.join(OUTPUT_DIR, "best_checkpoint")
 
 BATCH_SIZE          = 16
-GRAD_ACCUM_STEPS    = 4          # effective batch = 64
+GRAD_ACCUM_STEPS    = 4
 EPOCHS              = 12
 SAVE_EVERY_N_EPOCHS = 3
 EARLY_STOP_PATIENCE = 4
@@ -40,16 +36,13 @@ MAX_SEQ_LEN         = 768
 DTYPE               = torch.bfloat16
 UNFREEZE_BLOCKS     = [8, 9, 10, 11]
 
-# ── DataLoader — GB10 unified memory safe ──────────────────
-NUM_WORKERS         = 2      # ARM bus saturation starts at 4+
-PIN_MEMORY          = False  # MUST False: no page-lock on unified mem
-PERSISTENT_WORKERS  = False  # MUST False: prevents epoch-boundary hang
+NUM_WORKERS         = 2
+PIN_MEMORY          = False
+PERSISTENT_WORKERS  = False
 
-# ── Watchdog ───────────────────────────────────────────────
 BATCH_TIMEOUT_SEC   = 300
 NAN_ABORT_LIMIT     = 3
 
-# Prompt instruction — sensor_tag prepended per-sample in forward_pass
 INSTRUCTION = (
     "Carefully analyze differences between pre- and post-disaster images. "
     "Detect even minor structural or environmental changes. "
@@ -65,10 +58,6 @@ os.makedirs(CHECKPOINT_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR,     exist_ok=True)
 os.makedirs(BEST_CKPT_DIR,  exist_ok=True)
 
-
-# ══════════════════════════════════════════════════════════
-#  SECTION 2 — WATCHDOG  (HANG-F)
-# ══════════════════════════════════════════════════════════
 
 _watchdog_timer = None
 
@@ -96,14 +85,6 @@ def watchdog_stop():
         _watchdog_timer.cancel()
         _watchdog_timer = None
 
-
-# ══════════════════════════════════════════════════════════
-#  SECTION 3 — SAFE COLLATE  (HANG-H)
-#
-#  Validates 5-tuple: (pre, post, label, task, is_sar).
-#  Matches DisasterDataset.__getitem__ exactly.
-#  is_sar bool → BoolTensor(B,) via default_collate.
-# ══════════════════════════════════════════════════════════
 
 _bad_sample_log = os.path.join(OUTPUT_DIR, "bad_samples.txt")
 
@@ -140,16 +121,9 @@ def safe_collate(batch):
         return None
 
 
-# ══════════════════════════════════════════════════════════
-#  SECTION 4 — CHECKPOINT HELPERS  (HANG-E + HANG-I)
-# ══════════════════════════════════════════════════════════
+REQUIRED_CKPT_FILES = ["lora", "projector_v3.pt", "adapters.pt", "optimizer.pt", "scheduler.pt"]
 
 def get_latest_checkpoint():
-    """
-    Returns the highest-numbered complete checkpoint.
-    Only accepts dirs with ALL 4 required files.
-    _tmp dirs from crashed saves are skipped.
-    """
     ckpt_epochs = []
     if os.path.isdir(CHECKPOINT_DIR):
         for name in os.listdir(CHECKPOINT_DIR):
@@ -158,14 +132,13 @@ def get_latest_checkpoint():
                 print(f"  [Resume] Ignoring incomplete save: {name}")
                 continue
             if name.startswith("epoch_") and os.path.isdir(full):
-                required = ["lora", "projector_v3.pt", "optimizer.pt", "scheduler.pt"]
-                if all(os.path.exists(os.path.join(full, r)) for r in required):
+                if all(os.path.exists(os.path.join(full, r)) for r in REQUIRED_CKPT_FILES):
                     try:
                         ckpt_epochs.append(int(name.split("_")[1]))
                     except ValueError:
                         pass
                 else:
-                    missing = [r for r in required
+                    missing = [r for r in REQUIRED_CKPT_FILES
                                if not os.path.exists(os.path.join(full, r))]
                     print(f"  [Resume] Skipping incomplete {name} (missing: {missing})")
     if not ckpt_epochs:
@@ -174,9 +147,16 @@ def get_latest_checkpoint():
     return os.path.join(CHECKPOINT_DIR, f"epoch_{latest}"), latest
 
 
-def save_checkpoint(epoch, model, projector, clip_model, clip_trainable_params,
+def clip_partial_state(clip_model):
+    return {
+        k: v for k, v in clip_model.state_dict().items()
+        if any(f"resblocks.{i}" in k for i in UNFREEZE_BLOCKS)
+        or "ln_post" in k
+    }
+
+
+def save_checkpoint(epoch, model, projector, alignment, clip_model,
                     optimizer, scheduler, logs, subdir=None):
-    """Atomic save: write to _tmp, then rename. Crash never corrupts previous ckpt."""
     import shutil
     final_path = subdir if subdir else os.path.join(CHECKPOINT_DIR, f"epoch_{epoch}")
     tmp_path   = final_path + "_tmp"
@@ -187,20 +167,14 @@ def save_checkpoint(epoch, model, projector, clip_model, clip_trainable_params,
 
     try:
         model.save_pretrained(os.path.join(tmp_path, "lora"))
-        torch.save(projector.state_dict(),
-                   os.path.join(tmp_path, "projector_v3.pt"))
-        clip_state = {
-            k: v for k, v in clip_model.state_dict().items()
-            if any(f"resblocks.{i}" in k for i in UNFREEZE_BLOCKS)
-            or "ln_post" in k
-        }
-        torch.save(clip_state,             os.path.join(tmp_path, "clip_partial.pt"))
-        torch.save(optimizer.state_dict(), os.path.join(tmp_path, "optimizer.pt"))
-        torch.save(scheduler.state_dict(), os.path.join(tmp_path, "scheduler.pt"))
+        torch.save(projector.state_dict(),        os.path.join(tmp_path, "projector_v3.pt"))
+        torch.save(alignment.state_dict(),        os.path.join(tmp_path, "adapters.pt"))
+        torch.save(clip_partial_state(clip_model), os.path.join(tmp_path, "clip_partial.pt"))
+        torch.save(optimizer.state_dict(),        os.path.join(tmp_path, "optimizer.pt"))
+        torch.save(scheduler.state_dict(),        os.path.join(tmp_path, "scheduler.pt"))
         with open(os.path.join(tmp_path, "train_log.json"), "w") as f:
             json.dump(logs, f, indent=4)
 
-        # Atomic replace
         if os.path.exists(final_path):
             shutil.rmtree(final_path)
         os.rename(tmp_path, final_path)
@@ -211,14 +185,8 @@ def save_checkpoint(epoch, model, projector, clip_model, clip_trainable_params,
         traceback.print_exc()
 
 
-def load_checkpoint_state(ckpt_path, projector, clip_model,
-                           optimizer, scheduler, total_steps):
-    """
-    Loads projector, CLIP partial, optimizer, scheduler.
-    LoRA is NOT loaded here — it was already loaded in Section 11
-    via PeftModel.from_pretrained. Loading again would double-wrap.
-    Returns the existing train_log list for appending.
-    """
+def load_checkpoint_state(ckpt_path, projector, alignment, clip_model,
+                          optimizer, scheduler, total_steps):
     tqdm.write(f"\n[Resume] Loading state: {ckpt_path}")
     tqdm.write("  LoRA: loaded earlier via PeftModel.from_pretrained")
 
@@ -226,6 +194,11 @@ def load_checkpoint_state(ckpt_path, projector, clip_model,
         os.path.join(ckpt_path, "projector_v3.pt"),
         map_location=device, weights_only=True))
     tqdm.write("  Projector loaded")
+
+    alignment.load_state_dict(torch.load(
+        os.path.join(ckpt_path, "adapters.pt"),
+        map_location=device, weights_only=True))
+    tqdm.write("  Optical/SAR adapters loaded")
 
     clip_ckpt = os.path.join(ckpt_path, "clip_partial.pt")
     if os.path.exists(clip_ckpt):
@@ -264,24 +237,11 @@ def load_checkpoint_state(ckpt_path, projector, clip_model,
     return []
 
 
-# ══════════════════════════════════════════════════════════
-#  SECTION 5 — SENSOR TAG
-#
-#  Byte-identical to sensor_tag() in test_pipeline_v4.py.
-#  First token of every training prompt.
-# ══════════════════════════════════════════════════════════
-
 def sensor_tag(is_sar: bool) -> str:
     if is_sar:
-        return "[SENSOR: OPTICAL\u2192SAR]\n"
-    return "[SENSOR: OPTICAL\u2192OPTICAL]\n"
+        return "[SENSOR: OPTICAL→SAR]\n"
+    return "[SENSOR: OPTICAL→OPTICAL]\n"
 
-
-# ══════════════════════════════════════════════════════════
-#  SECTION 6 — TASK PROMPT
-#
-#  Byte-identical to map_task() in test_pipeline_v4.py.
-# ══════════════════════════════════════════════════════════
 
 def map_task(t):
     t = t.lower().strip()
@@ -292,11 +252,6 @@ def map_task(t):
     else:
         raise ValueError(f"Unknown task: '{t}'")
 
-
-# ══════════════════════════════════════════════════════════
-#  SECTION 7 — CLIP  (HANG-J)
-#  float32 intentional — avoids subnormal-value stall on GB10
-# ══════════════════════════════════════════════════════════
 
 clip_model, _, preprocess = open_clip.create_model_and_transforms(
     "ViT-B-16", pretrained="openai"
@@ -318,10 +273,6 @@ clip_total_m     = sum(p.numel() for p in clip_model.parameters()) / 1e6
 print(f"[CLIP] Trainable: {clip_trainable_m:.2f}M / {clip_total_m:.2f}M (float32)")
 
 
-# ══════════════════════════════════════════════════════════
-#  SECTION 8 — DATA  (HANG-A + HANG-H)
-# ══════════════════════════════════════════════════════════
-
 train_dataset = DisasterDataset(TRAIN_JSON, preprocess, image_root="data")
 val_dataset   = DisasterDataset(VAL_JSON,   preprocess, image_root="data")
 print(f"[Data] Train: {len(train_dataset)} | Val: {len(val_dataset)}")
@@ -340,38 +291,16 @@ train_loader = DataLoader(train_dataset, shuffle=True,  **_loader_kwargs)
 val_loader   = DataLoader(val_dataset,   shuffle=False, **_loader_kwargs)
 
 
-# ══════════════════════════════════════════════════════════
-#  SECTION 9 — PROJECTOR
-# ══════════════════════════════════════════════════════════
+alignment = CrossSensorAlignment().to(device).float()
+alignment_m = sum(p.numel() for p in alignment.parameters()) / 1e6
+print(f"[Adapters] A_opt + A_sar: {alignment_m:.2f}M params (float32)")
 
 projector = MultimodalProjectorV3().to(device).to(DTYPE)
 
 
-# ══════════════════════════════════════════════════════════
-#  SECTION 10 — TOKENIZER
-# ══════════════════════════════════════════════════════════
-
 tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2-1.5B-Instruct")
 tokenizer.pad_token = tokenizer.eos_token
 
-
-# ══════════════════════════════════════════════════════════
-#  SECTION 11 — MODEL BUILD + AUTO-RESUME
-#
-#  RESUME PATH:
-#    1. Detect latest complete checkpoint
-#    2. Build raw base LLM (no LoRA yet)
-#    3. Load LoRA via PeftModel.from_pretrained(is_trainable=True)
-#       — one clean operation, no double-wrap possible
-#    4. Build optimizer + scheduler
-#    5. load_checkpoint_state() — projector, CLIP, opt, sched
-#    6. Restore best_val_loss + patience from log
-#
-#  FRESH START PATH:
-#    1. Build raw base LLM
-#    2. Wrap with get_peft_model() + LoraConfig
-#    3. Build optimizer + scheduler
-# ══════════════════════════════════════════════════════════
 
 ckpt_path, start_epoch = get_latest_checkpoint()
 
@@ -391,8 +320,6 @@ if ckpt_path is not None:
     model = AutoModelForCausalLM.from_pretrained(
         "Qwen/Qwen2-1.5B-Instruct", torch_dtype=DTYPE,
     ).to(device)
-
-    # Single clean load — no double-adapter wrap
     model = PeftModel.from_pretrained(
         model,
         os.path.join(ckpt_path, "lora"),
@@ -410,17 +337,18 @@ else:
     model.print_trainable_parameters()
 
 
-# ══════════════════════════════════════════════════════════
-#  SECTION 12 — OPTIMIZER + SCHEDULER
-# ══════════════════════════════════════════════════════════
-
 total_steps  = math.ceil(len(train_loader) / GRAD_ACCUM_STEPS) * EPOCHS
 warmup_steps = int(total_steps * WARMUP_RATIO)
+
+def trainable_params():
+    return (list(model.parameters()) + list(projector.parameters())
+            + list(alignment.parameters()) + clip_trainable_params)
 
 def build_optimizer():
     return torch.optim.AdamW([
         {"params": model.parameters(),     "lr": LR_LLM,           "weight_decay": 0.01},
         {"params": projector.parameters(), "lr": LR_LLM,           "weight_decay": 0.01},
+        {"params": alignment.parameters(), "lr": LR_LLM,           "weight_decay": 0.01},
         {"params": clip_trainable_params,  "lr": LR_CLIP_UNFREEZE, "weight_decay": 0.0},
     ])
 
@@ -433,21 +361,16 @@ scheduler = build_scheduler(optimizer)
 print(f"[Scheduler] total_steps={total_steps}  warmup={warmup_steps}")
 
 
-# ══════════════════════════════════════════════════════════
-#  SECTION 13 — COMPLETE RESUME / INIT TRAINING STATE
-# ══════════════════════════════════════════════════════════
-
 best_val_loss    = float("inf")
 patience_counter = 0
 
 if ckpt_path is not None:
     logs = load_checkpoint_state(
-        ckpt_path, projector, clip_model,
+        ckpt_path, projector, alignment, clip_model,
         optimizer, scheduler, total_steps,
     )
     if logs:
         best_val_loss = min(e["val_loss"] for e in logs)
-        # Recompute patience: trailing epochs without improvement
         patience_counter = 0
         for entry in reversed(logs):
             if entry.get("val_loss", float("inf")) > best_val_loss:
@@ -462,33 +385,19 @@ else:
     print()
 
 
-# ══════════════════════════════════════════════════════════
-#  SECTION 14 — FUSION HELPER
-# ══════════════════════════════════════════════════════════
+def set_train(flag):
+    for m in (clip_model, model, projector, alignment):
+        m.train(flag)
 
-def fuse_features(pre_feat, post_feat):
-    diff = post_feat - pre_feat
-    return torch.cat([pre_feat, post_feat, diff], dim=1)   # (B, 1536)
-
-
-# ══════════════════════════════════════════════════════════
-#  SECTION 15 — FORWARD PASS
-#
-#  Prompt per sample: sensor_tag + map_task + INSTRUCTION + label
-#  Byte-identical to test_pipeline_v4.py prompt construction.
-#
-#  is_sar_flags: BoolTensor (B,) from DataLoader.
-#  Stays on CPU — only used for string formatting, not GPU math.
-# ══════════════════════════════════════════════════════════
 
 def forward_pass(pre_img, post_img, labels, tasks, is_sar_flags):
-    # CLIP in float32 — no autocast here (HANG-J)
-    pre_feat  = clip_model.encode_image(pre_img.float())
-    post_feat = clip_model.encode_image(post_img.float())
-    fusion    = fuse_features(pre_feat, post_feat)   # (B, 1536) float32
+    h_pre  = clip_model.encode_image(pre_img.float())
+    h_post = clip_model.encode_image(post_img.float())
+    f_pre, f_post = alignment(h_pre, h_post, is_sar_flags)
+    fusion = fuse_features(f_pre, f_post)
 
     with torch.amp.autocast("cuda", dtype=DTYPE):
-        proj = projector(fusion)   # (B, 64, 1536) bfloat16
+        proj = projector(fusion)
 
         texts = [
             sensor_tag(bool(sar)) + map_task(t) + INSTRUCTION + l
@@ -517,72 +426,14 @@ def forward_pass(pre_img, post_img, labels, tasks, is_sar_flags):
     return outputs.loss
 
 
-# ══════════════════════════════════════════════════════════
-#  SECTION 16 — SANITY CHECK  (fresh start only)
-# ══════════════════════════════════════════════════════════
-
-if start_epoch == 0:
-    print("[Sanity] Fresh start — running 30-step overfit check...")
-    clip_model.train(); model.train(); projector.train()
-
-    sb = next(iter(train_loader))
-    if sb is None:
-        print("[Sanity] WARNING: first batch None — check dataset")
-    else:
-        pre_s    = sb[0][:1].to(device)
-        post_s   = sb[1][:1].to(device)
-        lab_s    = [sb[2][0]]
-        task_s   = [sb[3][0]]
-        is_sar_s = sb[4][:1]   # BoolTensor (1,)
-
-        sanity_opt = torch.optim.AdamW(
-            list(model.parameters()) + list(projector.parameters()), lr=1e-3)
-
-        sl = None
-        for step in range(30):
-            sl = forward_pass(pre_s, post_s, lab_s, task_s, is_sar_s)
-            if not torch.isfinite(sl):
-                print(f"  NaN/Inf at step {step} — check model dims!"); break
-            sanity_opt.zero_grad()
-            sl.backward()
-            sanity_opt.step()
-            if step % 10 == 0:
-                print(f"  Step {step:02d} | loss={sl.item():.4f}")
-
-        if sl is not None:
-            status = "OK" if sl.item() <= 2.0 else "HIGH — check dims!"
-            print(f"  Final sanity loss: {sl.item():.4f}  [{status}]")
-
-    alloc  = torch.cuda.memory_allocated() / 1e9
-    reserv = torch.cuda.memory_reserved()  / 1e9
-    print(f"[Memory] Alloc={alloc:.1f}GB  Reserved={reserv:.1f}GB  "
-          f"Free~{130.7-reserv:.1f}GB\n")
-
-    torch.cuda.empty_cache()
-    optimizer = build_optimizer()
-    scheduler = build_scheduler(optimizer)
-
-else:
-    print(f"[Sanity] Skipped — resuming from epoch {start_epoch}.\n")
-
-
-# ══════════════════════════════════════════════════════════
-#  SECTION 17 — TRAINING LOOP
-#
-#  5-element batch: pre_img, post_img, labels, tasks, is_sar_flags
-#  is_sar_flags: BoolTensor(B,) — passed directly to forward_pass.
-# ══════════════════════════════════════════════════════════
-
 for epoch in range(start_epoch, EPOCHS):
     tqdm.write(f"\nEpoch {epoch+1}/{EPOCHS}")
 
-    # ── TRAIN ──────────────────────────────────────────────
-    clip_model.train(); model.train(); projector.train()
+    set_train(True)
 
-    total_train_loss  = 0.0
-    accum_loss_scalar = 0.0
-    skipped_batches   = 0
-    consecutive_nan   = 0
+    total_train_loss = 0.0
+    skipped_batches  = 0
+    consecutive_nan  = 0
     optimizer.zero_grad()
 
     loop = tqdm(train_loader, desc=f"Epoch {epoch+1} train", dynamic_ncols=True)
@@ -598,7 +449,6 @@ for epoch in range(start_epoch, EPOCHS):
         pre_img, post_img, labels, tasks, is_sar_flags = batch
         pre_img  = pre_img.to(device,  non_blocking=False)
         post_img = post_img.to(device, non_blocking=False)
-        # is_sar_flags stays on CPU — string formatting only
 
         try:
             loss = forward_pass(
@@ -619,25 +469,20 @@ for epoch in range(start_epoch, EPOCHS):
             optimizer.zero_grad()
             if consecutive_nan >= NAN_ABORT_LIMIT:
                 tqdm.write("  [ABORT] Saving checkpoint and exiting.")
-                save_checkpoint(epoch+1, model, projector, clip_model,
-                                clip_trainable_params, optimizer, scheduler, logs)
+                save_checkpoint(epoch+1, model, projector, alignment, clip_model,
+                                optimizer, scheduler, logs)
                 watchdog_stop()
                 sys.exit(1)
             continue
         else:
             consecutive_nan = 0
 
-        scaled = loss / GRAD_ACCUM_STEPS
-        scaled.backward()
-        accum_loss_scalar += scaled.item()
-        total_train_loss  += loss.item()
+        (loss / GRAD_ACCUM_STEPS).backward()
+        total_train_loss += loss.item()
 
         if (step_i + 1) % GRAD_ACCUM_STEPS == 0:
-            torch.nn.utils.clip_grad_norm_(
-                list(model.parameters()) + list(projector.parameters())
-                + clip_trainable_params, MAX_GRAD_NORM)
+            torch.nn.utils.clip_grad_norm_(trainable_params(), MAX_GRAD_NORM)
             optimizer.step(); scheduler.step(); optimizer.zero_grad()
-            accum_loss_scalar = 0.0
 
         loop.set_postfix(
             loss=f"{loss.item():.4f}",
@@ -645,11 +490,8 @@ for epoch in range(start_epoch, EPOCHS):
             skip=skipped_batches,
         )
 
-    # Flush remaining accumulated gradients
     if len(train_loader) % GRAD_ACCUM_STEPS != 0:
-        torch.nn.utils.clip_grad_norm_(
-            list(model.parameters()) + list(projector.parameters())
-            + clip_trainable_params, MAX_GRAD_NORM)
+        torch.nn.utils.clip_grad_norm_(trainable_params(), MAX_GRAD_NORM)
         optimizer.step(); scheduler.step(); optimizer.zero_grad()
 
     effective  = max(1, len(train_loader) - skipped_batches)
@@ -659,8 +501,7 @@ for epoch in range(start_epoch, EPOCHS):
 
     torch.cuda.empty_cache()
 
-    # ── VALIDATION ──────────────────────────────────────────
-    clip_model.eval(); model.eval(); projector.eval()
+    set_train(False)
 
     total_val_loss = 0.0
     val_batches    = 0
@@ -697,7 +538,6 @@ for epoch in range(start_epoch, EPOCHS):
         + (f"  (val_skip={val_skipped})" if val_skipped else "")
     )
 
-    # Append to existing log — no gaps, no overwrites
     logs.append({
         "epoch":      epoch + 1,
         "train_loss": round(train_loss, 6),
@@ -708,17 +548,16 @@ for epoch in range(start_epoch, EPOCHS):
     if improved:
         best_val_loss    = val_loss
         patience_counter = 0
-        save_checkpoint(epoch+1, model, projector, clip_model,
-                        clip_trainable_params, optimizer, scheduler, logs,
-                        subdir=BEST_CKPT_DIR)
+        save_checkpoint(epoch+1, model, projector, alignment, clip_model,
+                        optimizer, scheduler, logs, subdir=BEST_CKPT_DIR)
         tqdm.write(f"  New best val loss: {best_val_loss:.4f}")
     else:
         patience_counter += 1
         tqdm.write(f"  No improvement. Patience: {patience_counter}/{EARLY_STOP_PATIENCE}")
 
     if (epoch+1) % SAVE_EVERY_N_EPOCHS == 0 or (epoch+1) == EPOCHS:
-        save_checkpoint(epoch+1, model, projector, clip_model,
-                        clip_trainable_params, optimizer, scheduler, logs)
+        save_checkpoint(epoch+1, model, projector, alignment, clip_model,
+                        optimizer, scheduler, logs)
 
     if patience_counter >= EARLY_STOP_PATIENCE:
         tqdm.write(f"\nEarly stopping at epoch {epoch+1}. "
@@ -726,22 +565,14 @@ for epoch in range(start_epoch, EPOCHS):
         break
 
 
-# ══════════════════════════════════════════════════════════
-#  SECTION 18 — FINAL SAVE
-# ══════════════════════════════════════════════════════════
-
 watchdog_stop()
 
 tqdm.write("\n[Final] Saving last epoch weights...")
 try:
     model.save_pretrained(os.path.join(OUTPUT_DIR, "lora"))
-    torch.save(projector.state_dict(),
-               os.path.join(OUTPUT_DIR, "projector_v3.pt"))
-    torch.save(
-        {k: v for k, v in clip_model.state_dict().items()
-         if any(f"resblocks.{i}" in k for i in UNFREEZE_BLOCKS) or "ln_post" in k},
-        os.path.join(OUTPUT_DIR, "clip_partial_ft.pt"),
-    )
+    torch.save(projector.state_dict(),         os.path.join(OUTPUT_DIR, "projector_v3.pt"))
+    torch.save(alignment.state_dict(),         os.path.join(OUTPUT_DIR, "adapters.pt"))
+    torch.save(clip_partial_state(clip_model), os.path.join(OUTPUT_DIR, "clip_partial_ft.pt"))
     with open(os.path.join(OUTPUT_DIR, "train_log.json"), "w") as f:
         json.dump(logs, f, indent=4)
 except Exception as e:

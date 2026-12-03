@@ -1,13 +1,3 @@
-# ==========================================================
-# DOMAIN-SPECIFIC EVALUATION V5 — FAST (Batched + Light Model)
-#
-# Model     : Qwen/Qwen2.5-7B-Instruct  (~10x faster than 32B)
-# Speed     : ~8-12 samples/min  →  ~2-3 hrs for 1554 samples
-# Scoring   : Identical prompts/rubric to V4 (Table 7 verbatim)
-# Changes   : Batched inference, lighter model, left-padding
-#             for batch generation, everything else unchanged.
-# ==========================================================
-
 import json
 import os
 import re
@@ -17,9 +7,7 @@ from typing import Optional
 from tqdm import tqdm
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
-# ══════════════════════════════════════════════════════════
-#  SECTION 1 — CONFIG
-# ══════════════════════════════════════════════════════════
+
 
 BASE_DIR     = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PRED_FILE = os.path.join(

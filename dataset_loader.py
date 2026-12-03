@@ -1,28 +1,3 @@
-# ==========================================================
-# DATASET LOADER — aligned with the manuscript (Sec. 2.3)
-#
-# File name: dataset_loader.py  (the training script imports
-#   "from dataset_loader import DisasterDataset"; the old name
-#   dataset_loaderv3.5.py cannot be imported because of the dot)
-#
-# Logic is UNCHANGED from dataset_loaderv3.5.py.
-#
-# SAR pipeline (paper Sec. 2.3):
-#   Stage 1: grayscale + MedianFilter(3)   despeckle
-#   Stage 2: log1p                         log(1 + x)
-#   Stage 3: percentile [1, 99] stretch
-#   -> 3-channel image -> standard OpenCLIP transform
-# Optical: convert("RGB") -> standard OpenCLIP transform
-#
-# Return: 5-tuple (pre_img, post_img, label, task, is_sar)
-#   is_sar is used by the training / inference scripts to
-#   (a) prepend the sensor tag and (b) route the post-disaster
-#   feature through the optical or SAR adapter (Sec. 2.5).
-#
-# preprocess_sar() must stay identical in train, evaluate and
-# test_pipeline scripts.
-# ==========================================================
-
 import os
 import json
 import numpy as np
